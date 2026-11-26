@@ -31,7 +31,7 @@ export default async function handler(request: Request): Promise<Response> {
     const path = params.get('path') ?? '';
     params.delete('path');
 
-    const endpoint = path.replace(/^\/+/, '').replace(/\/+$/, '');
+    const endpoint = path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.view$/i, '');
     if (!endpoint) {
         return new Response(JSON.stringify({
             'subsonic-response': {

@@ -111,6 +111,16 @@ describe('handleSubsonicRequest auth and envelope', () => {
         expect(body.type).toBe('folia-subsonic');
     });
 
+    it('accepts the .view suffix clients send (ping.view)', async () => {
+        const body = await subsonicBody(await call('ping.view'));
+        expect(body.status).toBe('ok');
+    });
+
+    it('strips a .view suffix case-insensitively (ping.VIEW)', async () => {
+        const body = await subsonicBody(await call('ping.VIEW'));
+        expect(body.status).toBe('ok');
+    });
+
     it('rejects a wrong password with Subsonic error 40', async () => {
         const body = await subsonicBody(await handleSubsonicRequest(
             'ping', params({ u: 'cyrus', p: 'wrong' }), env, { fetchImpl: mockFetch },

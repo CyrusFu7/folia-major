@@ -24,7 +24,7 @@ export default async function handler(request) {
     const params = new URLSearchParams(url.search);
     const path = params.get('path') ?? '';
     params.delete('path');
-    const endpoint = path.replace(/^\/+/, '').replace(/\/+$/, '');
+    const endpoint = path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.view$/i, '');
     if (!endpoint) {
         return new Response(JSON.stringify({
             'subsonic-response': {

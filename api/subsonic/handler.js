@@ -511,7 +511,7 @@ export async function handleSubsonicRequest(endpoint, params, env, ports = {}) {
         if (Object.keys(session).length === 0 && kvConfigured(env)) {
             Object.assign(session, await loadSessionFromKv(env, ports.fetchImpl ?? fetch));
         }
-        const normalized = endpoint.replace(/^\/+/, '').replace(/\/+$/, '');
+        const normalized = endpoint.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.view$/i, '');
         switch (normalized) {
             case 'ping':
                 return handlePing();
