@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { handleSetupRequest } from '../../../api-ts/subsonic/setup.js';
 import { sealJson, SETUP_KEY_LABEL } from '../../../api-ts/subsonic/crypto.js';
 import type { SubsonicEnv } from '../../../api-ts/subsonic/sessions.js';
+import { createFakeBlobFetch } from './fakeBlob.js';
 
 // test/unit/subsonic/setup.test.ts
 // 设置页：密码换 setup token、状态读取、保存（KV 与 token 两种模式）。
@@ -141,5 +142,51 @@ describe('setup page', () => {
         const response = await handleSetupRequest(post('netease-qr-key', {}, token), env, qrFetch);
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ code: 200, data: { unikey: 'qr-key-1' } });
+    });
+
+    it('saves to Blob in blob mode and merges across two saves without a bridge token', async () => {
+        const fake = createFakeBlobFetch();
+        const blobFetch = (async (rawUrl: string, init?: unknown) => (
+            rawUrl.includes('vercel.com/api/blob') || rawUrl.includes('fake.public.blob.vercel-storage.com')
+                ? fake.fetch(rawUrl, init as never)
+                : mockFetch(rawUrl)
+        )) as unknown as typeof fetch;
+        const blobEnv: SubsonicEnv = {
+            ...env,
+            KV_REST_API_URL: undefined,
+            KV_REST_API_TOKEN: undefined,
+            BLOB_READ_WRITE_TOKEN: 'vercel_blob_rw_test_store_testtoken',
+        };
+        const token = await setupToken();
+        const first = await handleSetupRequest(post('save', { qqToken: 'new-qq-token' }, token), blobEnv, blobFetch);
+        expect(first.status).toBe(200);
+        expect(await first.json()).toEqual({ mode: 'blob', saved: true });
+        // 第二次登录网易云时不带 bridgeToken：服务端合并，QQ 会话不能丢（M2 的根因修复）。
+        const second = await handleSetupRequest(post('save', { neteaseCookie: 'MUSIC_U=x' }, token), blobEnv, blobFetch);
+        expect(second.status).toBe(200);
+        expect(await second.json()).toEqual({ mode: 'blob', saved: true });
+        const status = await handleSetupRequest(post('status', {}, token), blobEnv, blobFetch);
+        expect(status.status).toBe(200);
+        const body = await status.json() as {
+            mode: string;
+            qq: { loggedIn: boolean };
+            netease: { loggedIn: boolean };
+        };
+        expect(body.mode).toBe('blob');
+        expect(body.qq.loggedIn).toBe(true);
+        expect(body.netease.loggedIn).toBe(true);
+    });
+
+    it('serves the page with the token-restore input, nickname escaping, QR timeout and blob mode text', async () => {
+        const response = await handleSetupRequest(new Request('https://host/api/subsonic-setup'), env, mockFetch);
+        const html = await response.text();
+        expect(html).toContain('id="pasteToken"');
+        expect(html).toContain('id="loadTokenBtn"');
+        expect(html).toContain('subsonic-bridge-token');
+        expect(html).toContain('escapeHtml');
+        expect(html).toContain('qrPolls');
+        expect(html).toContain('服务端保存（Blob）');
+        expect(html).toContain('最多取 1000 首');
+        expect(html).toContain('粘贴已有的桥接 token');
     });
 });

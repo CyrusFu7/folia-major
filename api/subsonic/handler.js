@@ -7,7 +7,7 @@
 import { authenticateSubsonic } from './auth.js';
 import { encodeFolderId, encodeLikedPlaylistId, isLikedPlaylistId, parseSubsonicId, } from './ids.js';
 import { getNeAlbum, getNeArtist, getNeArtistAlbums, getNeArtistCoverUrl, getNeLikedSongs, getNePlayUrl, getNePlaylistCoverUrl, getNePlaylistTracks, getNePlaylists, getNeSongCoverUrl, getQqAlbum, getQqArtist, getQqArtistAlbums, getQqLikedSongs, getQqPlayUrl, getQqPlaylistCoverUrl, getQqPlaylistTracks, getQqPlaylists, getQqSongCoverUrl, normalizeNeAlbum, normalizeNeArtist, normalizeNeSong, normalizeQqAlbum, normalizeQqSong, qqAlbumCoverUrl, qqArtistAvatarUrl, searchNe, searchQq, } from './platforms.js';
-import { isQqSessionExpired, kvConfigured, loadSessionFromKv } from './sessions.js';
+import { isQqSessionExpired, loadSession, serverStorageConfigured } from './sessions.js';
 export const SUBSONIC_VERSION = '1.16.1';
 export const SUBSONIC_SERVER_VERSION = '1.0.0-folia-bridge';
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
@@ -100,7 +100,7 @@ function albumsFromSongs(songs) {
 }
 async function likedSongs(env, session, fetchImpl) {
     const [qq, ne] = await Promise.allSettled([
-        getQqLikedSongs(env, session, 100, fetchImpl),
+        getQqLikedSongs(env, session, fetchImpl),
         getNeLikedSongs(env, session, fetchImpl),
     ]);
     return [
@@ -415,10 +415,10 @@ function handleGetUser(params, env) {
             scrobblingEnabled: false,
             adminRole: false,
             settingsRole: false,
-            downloadRole: false,
+            downloadRole: true,
             uploadRole: false,
-            playlistRole: false,
-            coverArtRole: false,
+            playlistRole: true,
+            coverArtRole: true,
             commentRole: false,
             podcastRole: false,
             streamRole: true,
@@ -465,8 +465,11 @@ async function handleGetCoverArt(env, session, params, ports) {
     if (!url)
         return errorEnvelope(70, '找不到这张封面');
     // 网易云图片支持 `?param=宽y高` 缩放；QQ 的 T002 规则已固定 300 尺寸，不用拼。
-    if (size && /music\.126\.net/.test(url))
-        url += `?param=${size}y${size}`;
+    // `size` 只认纯数字（1–2000），别的直接忽略，不拼进跳转 URL。
+    const sizeNumber = /^\d+$/.test(size ?? '') ? Number(size) : NaN;
+    if (Number.isFinite(sizeNumber) && sizeNumber >= 1 && sizeNumber <= 2000 && /music\.126\.net/.test(url)) {
+        url += `?param=${sizeNumber}y${sizeNumber}`;
+    }
     return new Response(null, { status: 302, headers: { Location: url, 'cache-control': 'public, max-age=86400' } });
 }
 async function handleStream(env, session, params, ports) {
@@ -481,7 +484,7 @@ async function handleStream(env, session, params, ports) {
         }
         const result = await getQqPlayUrl(env, session, parsed.raw, fetchImpl);
         if (!result.url) {
-            if (result.httpStatus === 401 || (session.qqToken && isQqSessionExpired(session, (ports.now ?? Date.now)()))) {
+            if (result.httpStatus === 401) {
                 return errorEnvelope(50, QQ_SESSION_EXPIRED_MESSAGE);
             }
             return errorEnvelope(50, session.qqToken
@@ -499,7 +502,7 @@ async function handleStream(env, session, params, ports) {
 }
 /**
  * Subsonic 请求总入口：`endpoint` 是 rewrite 注入的 `path` 还原后的路径（`ping`、`search3`…），
- * `params` 是调用方原本带的 query。先鉴权，再按有没有 KV 会话补会话，最后分发。
+ * `params` 是调用方原本带的 query。先鉴权，再按有没有服务端会话补会话，最后分发。
  * 未知接口回 Subsonic 错误体；内部异常也包成错误体，不把堆栈与平台细节带出去。
  */
 export async function handleSubsonicRequest(endpoint, params, env, ports = {}) {
@@ -508,8 +511,8 @@ export async function handleSubsonicRequest(endpoint, params, env, ports = {}) {
         if (!auth.ok)
             return errorEnvelope(auth.code, auth.message);
         const session = { ...auth.session };
-        if (Object.keys(session).length === 0 && kvConfigured(env)) {
-            Object.assign(session, await loadSessionFromKv(env, ports.fetchImpl ?? fetch));
+        if (Object.keys(session).length === 0 && serverStorageConfigured(env)) {
+            Object.assign(session, await loadSession(env, ports.fetchImpl ?? fetch));
         }
         const normalized = endpoint.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.view$/i, '');
         switch (normalized) {
@@ -542,6 +545,9 @@ export async function handleSubsonicRequest(endpoint, params, env, ports = {}) {
             case 'getCoverArt':
                 return await handleGetCoverArt(env, session, params, ports);
             case 'stream':
+                return await handleStream(env, session, params, ports);
+            case 'download':
+                // 与 stream 同一条解析：Coda 的离线缓存可能调 download 而不是 stream。
                 return await handleStream(env, session, params, ports);
             default:
                 return errorEnvelope(0, `不支持的接口：${normalized}`);

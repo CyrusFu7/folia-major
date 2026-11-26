@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { authenticateSubsonic } from '../../../api-ts/subsonic/auth.js';
+import { authenticateSubsonic, timingSafeEqual } from '../../../api-ts/subsonic/auth.js';
 import { md5Hex } from '../../../api-ts/subsonic/md5.js';
 import { sealBridgeSession, type SubsonicEnv } from '../../../api-ts/subsonic/sessions.js';
 
@@ -49,6 +49,37 @@ describe('authenticateSubsonic', () => {
             env,
         );
         expect(result.ok).toBe(true);
+    });
+
+    it('accepts token + salt auth the way Coda builds it: fresh random salt per call', async () => {
+        // Coda 只发 t/s（见 NavidromeService.createToken）：每通请求现造一个 salt，
+        // t = md5(固定密码 + salt)。固定密码不变，salt 每次不同也要认。
+        const salt = `coda-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const result = await authenticateSubsonic(
+            params({ u: 'cyrus', t: md5Hex(`test-password${salt}`), s: salt }),
+            env,
+        );
+        expect(result.ok).toBe(true);
+    });
+
+    it('rejects token + salt auth when the password is a bridge token', async () => {
+        // 密码学边界：t/s 只把 md5(token + salt) 交给服务端，服务端没见过 token 原文，
+        // 就没法验这个 MD5 —— token 当密码只能走明文 p，不能走 t/s。所以 Coda 的密码
+        // 必须是固定环境密码，会话走服务端存储（KV/Blob）；这条用例把这条边界钉住。
+        const token = await sealBridgeSession(env, { qqToken: 'sealed-qq-token' });
+        expect(token).not.toBeNull();
+        const salt = 'coda-salt';
+        const result = await authenticateSubsonic(
+            params({ u: 'cyrus', t: md5Hex(`${token!}${salt}`), s: salt }),
+            env,
+        );
+        expect(result).toEqual({ ok: false, code: 40, message: 'Wrong username or password' });
+    });
+
+    it('timingSafeEqual compares digests, so different lengths do not short-circuit', async () => {
+        await expect(timingSafeEqual('short', 'a-much-longer-string')).resolves.toBe(false);
+        await expect(timingSafeEqual('same', 'same')).resolves.toBe(true);
+        await expect(timingSafeEqual('same', 'diff')).resolves.toBe(false);
     });
 
     it('rejects a token computed from a wrong password', async () => {

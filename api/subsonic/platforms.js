@@ -327,15 +327,48 @@ export async function getNeArtist(env, session, artistId, fetchImpl) {
     return normalizeNeArtist(body.data.artist);
 }
 // ---- 喜欢的歌 / 歌单（虚拟曲库的数据来源）----
-export async function getQqLikedSongs(env, session, limit, fetchImpl) {
+/** 喜欢的歌 / 歌单曲目分页：每页 100 首，最多翻 10 页（每处最多 1000 首），免得一次浏览拖垮 Edge 函数。 */
+const LIBRARY_PAGE_SIZE = 100;
+const LIBRARY_MAX_PAGES = 10;
+const MAX_LIKED_SONGS = LIBRARY_PAGE_SIZE * LIBRARY_MAX_PAGES;
+/**
+ * 分页取歌：按 offset 一页页取，直到短页、总数到了、或一页都没添新歌。
+ * 去重是兜底：万一上游不认 offset、每页都回同一批，去重后一首新歌都没有就停，不原地打转。
+ */
+async function collectPagedSongs(fetchPage) {
+    const songs = [];
+    const seen = new Set();
+    for (let page = 0; page < LIBRARY_MAX_PAGES; page += 1) {
+        const { songs: pageSongs, total } = await fetchPage(page * LIBRARY_PAGE_SIZE);
+        let added = 0;
+        for (const song of pageSongs) {
+            if (seen.has(song.id))
+                continue;
+            seen.add(song.id);
+            songs.push(song);
+            added += 1;
+        }
+        if (pageSongs.length < LIBRARY_PAGE_SIZE || added === 0)
+            break;
+        if (total !== undefined && songs.length >= total)
+            break;
+    }
+    return songs;
+}
+export async function getQqLikedSongs(env, session, fetchImpl) {
     if (!session.qqToken)
         return [];
-    const { status, body } = await qqGet(env, session, '/user/liked-songs', { offset: 0, limit }, fetchImpl);
-    if (status !== 200 || !isRecord(body))
-        return [];
-    return asArray(body.songs)
-        .map((raw) => normalizeQqSong(raw))
-        .filter((song) => song !== null);
+    return collectPagedSongs(async (offset) => {
+        const { status, body } = await qqGet(env, session, '/user/liked-songs', { offset, limit: LIBRARY_PAGE_SIZE }, fetchImpl);
+        if (status !== 200 || !isRecord(body))
+            return { songs: [] };
+        return {
+            songs: asArray(body.songs)
+                .map((raw) => normalizeQqSong(raw))
+                .filter((song) => song !== null),
+            total: pickNumber(body, 'total'),
+        };
+    });
 }
 /** QQ 歌单列表原始条目：`/user/playlist` 一次回整份（qqProvider.getUserPlaylists）。 */
 export async function getQqPlaylistEntries(env, session, fetchImpl) {
@@ -387,14 +420,29 @@ export async function getQqPlaylistTracks(env, session, dissid, fetchImpl) {
         const entry = entries.find((item) => item.id === dissid || item.tid === dissid);
         if (entry) {
             if (entry.owned && entry.dirId === 201) {
-                return { songs: await getQqLikedSongs(env, session, 100, fetchImpl), name: entry.name };
+                return { songs: await getQqLikedSongs(env, session, fetchImpl), name: entry.name };
             }
             if (entry.owned && entry.tid !== undefined && entry.dirId !== undefined) {
-                const owned = await qqGet(env, session, '/user/playlist-detail', {
-                    tid: entry.tid, dirid: entry.dirId, offset: 0, limit: 100,
+                const tid = entry.tid;
+                const dirId = entry.dirId;
+                const total = entry.songCount > 0 ? entry.songCount : undefined;
+                // 先取第一页：凭据路由失败时往下走匿名路由（与原来一致）；成功了再翻页取全。
+                const firstPage = await qqGet(env, session, '/user/playlist-detail', {
+                    tid, dirid: dirId, offset: 0, limit: LIBRARY_PAGE_SIZE,
                 }, fetchImpl);
-                if (owned.status === 200 && isRecord(owned.body) && Array.isArray(owned.body.songs)) {
-                    return { songs: toSongs(owned.body.songs), name: entry.name };
+                if (firstPage.status === 200 && isRecord(firstPage.body) && Array.isArray(firstPage.body.songs)) {
+                    const firstSongs = toSongs(firstPage.body.songs);
+                    const songs = await collectPagedSongs(async (offset) => {
+                        if (offset === 0)
+                            return { songs: firstSongs, total };
+                        const page = await qqGet(env, session, '/user/playlist-detail', {
+                            tid, dirid: dirId, offset, limit: LIBRARY_PAGE_SIZE,
+                        }, fetchImpl);
+                        if (page.status !== 200 || !isRecord(page.body) || !Array.isArray(page.body.songs))
+                            return { songs: [] };
+                        return { songs: toSongs(page.body.songs), total };
+                    });
+                    return { songs, name: entry.name };
                 }
             }
             if (!entry.owned) {
@@ -432,7 +480,7 @@ export async function getNeUserId(env, session, fetchImpl) {
         return undefined;
     return pickNumber(body.profile, 'userId');
 }
-/** 网易云喜欢的歌：`/likelist` 给 id，再 `/song/detail` 批量取详情（最多 100 首）。 */
+/** 网易云喜欢的歌：`/likelist` 给全部 id，再 `/song/detail` 按 100 首分批取详情。 */
 export async function getNeLikedSongs(env, session, fetchImpl) {
     const userId = await getNeUserId(env, session, fetchImpl);
     if (!userId)
@@ -440,15 +488,34 @@ export async function getNeLikedSongs(env, session, fetchImpl) {
     const { status, body } = await neGet(env, session, '/likelist', { uid: userId }, fetchImpl);
     if (status !== 200 || !isRecord(body))
         return [];
-    const ids = asArray(body.ids).filter((id) => typeof id === 'number').slice(0, 100);
+    const ids = asArray(body.ids).filter((id) => typeof id === 'number').slice(0, MAX_LIKED_SONGS);
     if (ids.length === 0)
         return [];
-    const detail = await neGet(env, session, '/song/detail', { ids: ids.join(',') }, fetchImpl);
-    if (detail.status !== 200 || !isRecord(detail.body))
-        return [];
-    return asArray(detail.body.songs)
-        .map((raw) => normalizeNeSong(raw))
-        .filter((song) => song !== null);
+    // `/song/detail` 一次最多 100 首：按 100 分批，批之间并行，拼回原顺序并去重。
+    const batches = [];
+    for (let i = 0; i < ids.length; i += LIBRARY_PAGE_SIZE)
+        batches.push(ids.slice(i, i + LIBRARY_PAGE_SIZE));
+    const results = await Promise.allSettled(batches.map(async (batch) => {
+        const detail = await neGet(env, session, '/song/detail', { ids: batch.join(',') }, fetchImpl);
+        if (detail.status !== 200 || !isRecord(detail.body))
+            return [];
+        return asArray(detail.body.songs)
+            .map((raw) => normalizeNeSong(raw))
+            .filter((song) => song !== null);
+    }));
+    const songs = [];
+    const seen = new Set();
+    for (const result of results) {
+        if (result.status !== 'fulfilled')
+            continue;
+        for (const song of result.value) {
+            if (seen.has(song.id))
+                continue;
+            seen.add(song.id);
+            songs.push(song);
+        }
+    }
+    return songs;
 }
 /** 网易云歌单列表：`/user/playlist?uid=`。 */
 export async function getNePlaylists(env, session, fetchImpl) {
@@ -473,14 +540,19 @@ export async function getNePlaylists(env, session, fetchImpl) {
         };
     }).filter((item) => item !== null);
 }
-/** 网易云歌单曲目：`/playlist/track/all?id=`。 */
+/** 网易云歌单曲目：`/playlist/track/all?id=`，按 offset 翻页取全。 */
 export async function getNePlaylistTracks(env, session, playlistId, fetchImpl) {
-    const { status, body } = await neGet(env, session, '/playlist/track/all', { id: playlistId, limit: 100, offset: 0 }, fetchImpl);
-    if (status !== 200 || !isRecord(body))
-        return [];
-    return asArray(body.songs)
-        .map((raw) => normalizeNeSong(raw))
-        .filter((song) => song !== null);
+    return collectPagedSongs(async (offset) => {
+        const { status, body } = await neGet(env, session, '/playlist/track/all', { id: playlistId, limit: LIBRARY_PAGE_SIZE, offset }, fetchImpl);
+        if (status !== 200 || !isRecord(body))
+            return { songs: [] };
+        return {
+            songs: asArray(body.songs)
+                .map((raw) => normalizeNeSong(raw))
+                .filter((song) => song !== null),
+            total: pickNumber(body, 'total'),
+        };
+    });
 }
 // ---- 播放链接 ----
 /** QQ 播放链接：`/getMusicPlay/<mid>` 回包里的直链已被 qq.ts 改写成音频代理地址。 */

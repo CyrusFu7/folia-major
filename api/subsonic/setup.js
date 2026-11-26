@@ -4,12 +4,12 @@
 // token 放 sessionStorage，后续请求用 Bearer 头），再在页内登录：
 // QQ 手机号短信登录直接调同源的 `/api/qq/login/phone/*`（与 Folia 网页版同一条路）；
 // 网易云二维码登录经本路由中转到网易云 API（跨源直调要看 CORS，中转最稳）。
-// 登录成功后把会话存到服务端：配了 KV 就存 KV，没配就回一串密封桥接 token，
-// Cyrus 把它粘贴为 Coda 的密码（“token 当密码”模式）。
+// 登录成功后把会话存到服务端（KV 优先，没配 KV 用 Blob；两者都没配才回一串密封桥接
+// token，Cyrus 把它粘贴为 Coda 的密码 —— “token 当密码”模式）。
 // 本文件不产生也不保存任何密码明文；手机号、验证码、cookie 的值永不进日志。
 import { timingSafeEqual } from './auth.js';
 import { checkNeLogin, checkQqLogin, neApiBase, qqApiBase } from './platforms.js';
-import { BRIDGE_TOKEN_TTL_MS, kvConfigured, loadSessionFromKv, saveSessionToKv, sealBridgeSession, unsealBridgeSession, } from './sessions.js';
+import { BRIDGE_TOKEN_TTL_MS, blobConfigured, kvConfigured, loadSession, saveSession, sealBridgeSession, serverStorageConfigured, unsealBridgeSession, } from './sessions.js';
 import { sealJson, SETUP_KEY_LABEL, unsealJson } from './crypto.js';
 export const SETUP_TOKEN_TTL_MS = 30 * 60_000;
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
@@ -43,7 +43,7 @@ async function handleToken(request, env) {
         return jsonResponse({ error: '服务器未配置 QQ_SESSION_SECRET' }, 501);
     const body = await readJsonBody(request);
     const password = typeof body?.password === 'string' ? body.password : '';
-    if (!password || !timingSafeEqual(password, env.SUBSONIC_PASSWORD)) {
+    if (!password || !await timingSafeEqual(password, env.SUBSONIC_PASSWORD)) {
         return jsonResponse({ error: '密码不正确' }, 401);
     }
     const token = await sealJson(env.QQ_SESSION_SECRET, SETUP_KEY_LABEL, { kind: 'setup' }, SETUP_TOKEN_TTL_MS);
@@ -54,8 +54,8 @@ async function handleStatus(request, env, fetchImpl) {
         return jsonResponse({ error: '请先用密码登录设置页' }, 401);
     const body = await readJsonBody(request);
     let session = {};
-    if (kvConfigured(env)) {
-        session = await loadSessionFromKv(env, fetchImpl);
+    if (serverStorageConfigured(env)) {
+        session = await loadSession(env, fetchImpl);
     }
     else if (typeof body?.bridgeToken === 'string' && body.bridgeToken) {
         session = (await unsealBridgeSession(env, body.bridgeToken)) ?? {};
@@ -65,7 +65,7 @@ async function handleStatus(request, env, fetchImpl) {
         checkNeLogin(env, session, fetchImpl),
     ]);
     return jsonResponse({
-        mode: kvConfigured(env) ? 'kv' : 'token',
+        mode: kvConfigured(env) ? 'kv' : blobConfigured(env) ? 'blob' : 'token',
         qq,
         netease: ne,
     });
@@ -87,11 +87,12 @@ async function handleSave(request, env, fetchImpl) {
         patch.neteaseUserId = body.neteaseUserId;
     if (Object.keys(patch).length === 0)
         return jsonResponse({ error: '没有可保存的会话' }, 400);
-    if (kvConfigured(env)) {
-        const saved = await saveSessionToKv(env, patch, fetchImpl);
+    if (serverStorageConfigured(env)) {
+        // 服务端保存与已存会话合并：QQ、网易云分两次登录也不会互相覆盖。
+        const saved = await saveSession(env, patch, fetchImpl);
         if (!saved)
-            return jsonResponse({ error: '保存到 KV 失败' }, 502);
-        return jsonResponse({ mode: 'kv', saved: true });
+            return jsonResponse({ error: '保存到服务器失败' }, 502);
+        return jsonResponse({ mode: kvConfigured(env) ? 'kv' : 'blob', saved: true });
     }
     // token 模式没有服务端存储：这次保存要带上上一次发出的 bridgeToken 里的会话再合并，
     // 否则 QQ、网易云分两次登录会互相覆盖，只剩后一次的。
@@ -107,9 +108,9 @@ async function handleSave(request, env, fetchImpl) {
 async function handleBridgeToken(request, env, fetchImpl) {
     if (!await checkSetupToken(request, env))
         return jsonResponse({ error: '请先用密码登录设置页' }, 401);
-    if (!kvConfigured(env))
+    if (!serverStorageConfigured(env))
         return jsonResponse({ error: '当前是 token 模式，会话只在登录成功时返回，不存在服务端' }, 400);
-    const session = await loadSessionFromKv(env, fetchImpl);
+    const session = await loadSession(env, fetchImpl);
     if (Object.keys(session).length === 0)
         return jsonResponse({ error: '服务端还没有保存的会话，请先登录' }, 400);
     const token = await sealBridgeSession(env, session);
@@ -189,7 +190,7 @@ code { background: #f0f0f0; padding: 1px 5px; border-radius: 4px; word-break: br
   </div>
   <div id="mainBox" style="display:none">
     <p class="status" id="statusBox">正在读取登录状态…</p>
-    <p class="muted">Coda 服务器地址：<code>https://folia-major-cyrus-fu.vercel.app/rest</code><br>用户名：<code>${subsonicUser}</code><br>密码：部署时设定的 Subsonic 密码（KV 模式）；没配 KV 时用下面这串桥接 token 当密码。</p>
+    <p class="muted">Coda 服务器地址：<code>https://folia-major-cyrus-fu.vercel.app/rest</code><br>用户名：<code>${subsonicUser}</code><br>密码：部署时设定的 Subsonic 密码（服务端保存模式下 Coda 里就用这个密码；没配服务端存储时用下面这串桥接 token 当密码）。<br>曲库取自喜欢的歌和歌单，每处最多取 1000 首。</p>
     <button id="refreshBtn" class="secondary">刷新状态</button>
     <button id="exportBtn" class="secondary">导出桥接 token</button>
   </div>
@@ -210,14 +211,23 @@ code { background: #f0f0f0; padding: 1px 5px; border-radius: 4px; word-break: br
   <p id="neMsg" class="muted"></p>
 </div>
 <div class="card" id="tokenCard" style="display:none">
-  <h2>桥接 token（无 KV 模式用）</h2>
+  <h2>桥接 token（无服务端存储时用）</h2>
   <p class="muted">把下面这串粘贴为 Coda 的密码。不要发给别人，它就等于你的音乐账号登录态。</p>
   <textarea id="bridgeToken" rows="4" readonly></textarea>
   <button id="copyBtn" class="secondary">复制</button>
+  <input id="pasteToken" type="text" placeholder="粘贴已有的桥接 token，恢复上次的登录">
+  <button id="loadTokenBtn" class="secondary">使用该 token</button>
 </div>
 <script>
 const QQ_BASE = ${JSON.stringify(qqBase)};
-let savedBridgeToken = '';
+// 上次登录发出的桥接 token 存在 sessionStorage：刷新页面也不丢，QQ、网易云分两次登录才不会互相覆盖。
+let savedBridgeToken = sessionStorage.getItem('subsonic-bridge-token') || '';
+const setSavedBridgeToken = (token) => {
+  savedBridgeToken = token || '';
+  if (savedBridgeToken) sessionStorage.setItem('subsonic-bridge-token', savedBridgeToken);
+  else sessionStorage.removeItem('subsonic-bridge-token');
+};
+const escapeHtml = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const api = (action, body) => fetch('/api/subsonic-setup?action=' + action, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (sessionStorage.getItem('subsonic-setup-token') || '') },
@@ -243,17 +253,24 @@ async function refreshStatus() {
   const qq = res.body.qq || {}; const ne = res.body.netease || {};
   const qqExp = qq.expiresAt ? new Date(qq.expiresAt).toLocaleString() : '';
   $('statusBox').innerHTML =
-    '模式：' + (res.body.mode === 'kv' ? '服务端保存（KV）' : '桥接 token 当密码') + '<br>' +
-    'QQ 音乐：' + (qq.loggedIn ? '<span class="ok">已登录' + (qq.nickname ? '（' + qq.nickname + '）' : '') + (qqExp ? '，有效期至 ' + qqExp : '') + '</span>' : '<span class="bad">未登录</span>') + '<br>' +
-    '网易云音乐：' + (ne.loggedIn ? '<span class="ok">已登录' + (ne.nickname ? '（' + ne.nickname + '）' : '') + '</span>' : '<span class="bad">未登录</span>');
+    '模式：' + (res.body.mode === 'kv' ? '服务端保存（KV）' : res.body.mode === 'blob' ? '服务端保存（Blob）' : '桥接 token 当密码') + '<br>' +
+    'QQ 音乐：' + (qq.loggedIn ? '<span class="ok">已登录' + (qq.nickname ? '（' + escapeHtml(qq.nickname) + '）' : '') + (qqExp ? '，有效期至 ' + qqExp : '') + '</span>' : '<span class="bad">未登录</span>') + '<br>' +
+    '网易云音乐：' + (ne.loggedIn ? '<span class="ok">已登录' + (ne.nickname ? '（' + escapeHtml(ne.nickname) + '）' : '') + '</span>' : '<span class="bad">未登录</span>');
 }
 $('refreshBtn').onclick = () => refreshStatus();
 $('exportBtn').onclick = async () => {
   const res = await api('bridge-token', {});
-  if (res.body.bridgeToken) { savedBridgeToken = res.body.bridgeToken; show('tokenCard', true); $('bridgeToken').value = res.body.bridgeToken; }
+  if (res.body.bridgeToken) { setSavedBridgeToken(res.body.bridgeToken); show('tokenCard', true); $('bridgeToken').value = res.body.bridgeToken; }
   else alert(res.body.error || '导出失败');
 };
 $('copyBtn').onclick = () => { $('bridgeToken').select(); document.execCommand('copy'); };
+$('loadTokenBtn').onclick = () => {
+  const token = $('pasteToken').value.trim();
+  if (!token) { alert('请先粘贴桥接 token'); return; }
+  setSavedBridgeToken(token);
+  show('tokenCard', true); $('bridgeToken').value = token;
+  refreshStatus();
+};
 
 $('sendBtn').onclick = async () => {
   $('qqMsg').textContent = '发送中…';
@@ -274,32 +291,35 @@ $('verifyBtn').onclick = async () => {
   const data = res.body.data;
   if (res.status !== 200 || !data || !data.token) { $('qqMsg').textContent = res.body.message || '验证失败（HTTP ' + res.status + '）'; return; }
   const saved = await api('save', { qqToken: data.token, qqExpiresAt: data.expiresAt, ...(savedBridgeToken ? { bridgeToken: savedBridgeToken } : {}) });
-  if (saved.body.mode === 'token' && saved.body.bridgeToken) { savedBridgeToken = saved.body.bridgeToken; show('tokenCard', true); $('bridgeToken').value = saved.body.bridgeToken; }
+  if (saved.body.mode === 'token' && saved.body.bridgeToken) { setSavedBridgeToken(saved.body.bridgeToken); show('tokenCard', true); $('bridgeToken').value = saved.body.bridgeToken; }
   $('qqMsg').textContent = saved.status === 200 ? 'QQ 登录成功，已保存。' : ('保存失败：' + (saved.body.error || saved.status));
   refreshStatus();
 };
 
-let qrKey = ''; let qrTimer = null;
+let qrKey = ''; let qrTimer = null; let qrPolls = 0;
 $('qrBtn').onclick = async () => {
   $('neMsg').textContent = '正在获取二维码…';
   const keyRes = await api('netease-qr-key', {});
   const key = keyRes.body.data && keyRes.body.data.unikey;
   if (!key) { $('neMsg').textContent = '获取二维码失败：' + (keyRes.body.message || keyRes.status); return; }
   qrKey = key;
+  qrPolls = 0;
   const createRes = await api('netease-qr-create', { key });
   const qrimg = createRes.body.data && createRes.body.data.qrimg;
   if (!qrimg) { $('neMsg').textContent = '获取二维码失败：' + (createRes.body.message || createRes.status); return; }
   $('qrimg').src = qrimg; $('qrimg').style.display = '';
-  $('neMsg').textContent = '请用网易云音乐 App 扫码，每 3 秒自动检查一次。';
+  $('neMsg').textContent = '请用网易云音乐 App 扫码，每 3 秒自动检查一次（3 分钟后停止）。';
   clearInterval(qrTimer);
   qrTimer = setInterval(async () => {
+    qrPolls += 1;
+    if (qrPolls > 60) { clearInterval(qrTimer); $('neMsg').textContent = '二维码检查已超时（3 分钟），请重新获取。'; return; }
     const check = await api('netease-qr-check', { key: qrKey });
     const code = check.body.code;
     if (code === 803) {
       clearInterval(qrTimer);
       const cookie = check.body.cookie || '';
       const saved = await api('save', { neteaseCookie: cookie, ...(savedBridgeToken ? { bridgeToken: savedBridgeToken } : {}) });
-      if (saved.body.mode === 'token' && saved.body.bridgeToken) { savedBridgeToken = saved.body.bridgeToken; show('tokenCard', true); $('bridgeToken').value = saved.body.bridgeToken; }
+      if (saved.body.mode === 'token' && saved.body.bridgeToken) { setSavedBridgeToken(saved.body.bridgeToken); show('tokenCard', true); $('bridgeToken').value = saved.body.bridgeToken; }
       $('neMsg').textContent = saved.status === 200 ? '网易云登录成功，已保存。' : ('保存失败：' + (saved.body.error || saved.status));
       refreshStatus();
     } else if (code === 800) {
@@ -311,6 +331,7 @@ $('qrBtn').onclick = async () => {
 };
 if (sessionStorage.getItem('subsonic-setup-token')) {
   show('loginBox', false); show('mainBox', true); show('qqCard', true); show('neCard', true);
+  if (savedBridgeToken) { show('tokenCard', true); $('bridgeToken').value = savedBridgeToken; }
   refreshStatus();
 }
 </script>

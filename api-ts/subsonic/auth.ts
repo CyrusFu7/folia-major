@@ -5,6 +5,7 @@
 // 密码栏还可以填密封桥接 token（无 KV 时的“token 当密码”模式）：
 // 先比环境密码，比不上再试着解开它 —— 解得开就是合法凭证，同时把里面的会话交出去。
 
+import { sha256Hex } from './crypto.js';
 import { md5Hex } from './md5.js';
 import { unsealBridgeSession, type BridgeSession, type SubsonicEnv } from './sessions.js';
 
@@ -14,11 +15,14 @@ export type AuthResult =
 
 const WRONG_CREDENTIALS: AuthResult = { ok: false, code: 40, message: 'Wrong username or password' };
 
-/** 常量时间比较：密码比对不用 `===`，免得按前缀泄露长度信息。 */
-export function timingSafeEqual(a: string, b: string): boolean {
-    if (a.length !== b.length) return false;
+/**
+ * 常量时间比较：先把两边都 SHA-256 成定长摘要再逐字节比 —— 长度不同也不会
+ * 提前返回，调用方传进来的明文长度（比如环境密码的长度）不从耗时里泄露。
+ */
+export async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+    const [digestA, digestB] = await Promise.all([sha256Hex(a), sha256Hex(b)]);
     let diff = 0;
-    for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    for (let i = 0; i < digestA.length; i += 1) diff |= digestA.charCodeAt(i) ^ digestB.charCodeAt(i);
     return diff === 0;
 }
 
@@ -32,7 +36,7 @@ export async function authenticateSubsonic(params: URLSearchParams, env: Subsoni
 
     const plain = params.get('p');
     if (plain !== null) {
-        if (timingSafeEqual(plain, password)) return { ok: true, username, session: {} };
+        if (await timingSafeEqual(plain, password)) return { ok: true, username, session: {} };
         const tokenSession = await unsealBridgeSession(env, plain);
         if (tokenSession) return { ok: true, username, session: tokenSession };
         return WRONG_CREDENTIALS;
@@ -41,7 +45,7 @@ export async function authenticateSubsonic(params: URLSearchParams, env: Subsoni
     const token = params.get('t');
     const salt = params.get('s');
     if (token !== null && salt !== null) {
-        if (timingSafeEqual(token, md5Hex(password + salt))) return { ok: true, username, session: {} };
+        if (await timingSafeEqual(token, md5Hex(password + salt))) return { ok: true, username, session: {} };
         return WRONG_CREDENTIALS;
     }
 

@@ -6,6 +6,14 @@
 
 export const BRIDGE_KEY_LABEL = 'folia-subsonic-bridge-v1';
 export const SETUP_KEY_LABEL = 'folia-subsonic-setup-v1';
+/** 服务端 Blob 会话存储的密封标签：与发给 Coda 的桥接 token 分开派生，互不通用。 */
+export const BLOB_SESSION_KEY_LABEL = 'folia-subsonic-blob-session-v1';
+
+/** 文本的 SHA-256 十六进制摘要（Blob 会话路径名派生用，不可逆）。 */
+export async function sha256Hex(text: string): Promise<string> {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 const base64UrlEncode = (bytes: Uint8Array): string => {
     let binary = '';

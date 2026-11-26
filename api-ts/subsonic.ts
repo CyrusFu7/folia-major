@@ -19,6 +19,7 @@ const envFromProcess = (): SubsonicEnv => ({
     NETEASE_API_BASE: process.env.NETEASE_API_BASE,
     KV_REST_API_URL: process.env.KV_REST_API_URL,
     KV_REST_API_TOKEN: process.env.KV_REST_API_TOKEN,
+    BLOB_READ_WRITE_TOKEN: process.env.BLOB_READ_WRITE_TOKEN,
     QQ_SESSION_SECRET: process.env.QQ_SESSION_SECRET,
     QQ_SESSION_SECRET_PREVIOUS: process.env.QQ_SESSION_SECRET_PREVIOUS,
 });

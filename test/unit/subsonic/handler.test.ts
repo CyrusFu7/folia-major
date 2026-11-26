@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { handleSubsonicRequest } from '../../../api-ts/subsonic/handler.js';
-import { sealBridgeSession, type SubsonicEnv } from '../../../api-ts/subsonic/sessions.js';
+import { md5Hex } from '../../../api-ts/subsonic/md5.js';
+import { saveSession, sealBridgeSession, type SubsonicEnv } from '../../../api-ts/subsonic/sessions.js';
+import { createFakeBlobFetch } from './fakeBlob.js';
 
 // test/unit/subsonic/handler.test.ts
 // Subsonic 端点 handler：平台 HTTP 全部 mock 掉，只测桥接自己的逻辑。
@@ -288,5 +290,88 @@ describe('handleSubsonicRequest stream and cover art', () => {
         const body = await subsonicBody(await call('getCoverArt', { id: 'not-an-id' }));
         expect(body.status).toBe('failed');
         expect((body.error as { code: number }).code).toBe(70);
+    });
+
+    it('getCoverArt only appends a numeric size to NetEase image URLs', async () => {
+        const cover = async (size: string) => {
+            const response = await call('getCoverArt', { id: 'ne:album:512175', size });
+            expect(response.status).toBe(302);
+            return response.headers.get('Location') ?? '';
+        };
+        expect(await cover('200')).toBe('https://p3.music.126.net/xxx.jpg?param=200y200');
+        expect(await cover('abc')).toBe('https://p3.music.126.net/xxx.jpg');
+        expect(await cover('20000')).toBe('https://p3.music.126.net/xxx.jpg');
+        expect(await cover('100;evil')).toBe('https://p3.music.126.net/xxx.jpg');
+    });
+});
+
+describe('handleSubsonicRequest Coda token+salt auth with a server-side session (M1)', () => {
+    const blobEnv: SubsonicEnv = {
+        ...env,
+        BLOB_READ_WRITE_TOKEN: 'vercel_blob_rw_test_store_testtoken',
+    };
+
+    it('serves the library to Coda after the setup page saved the session to Blob', async () => {
+        // 端到端复现 Coda 的真实调用：设置页把登录会话存进 Blob，Coda 用固定密码 + 现造 salt
+        // 调 t/s 鉴权，桥接从 Blob 补会话，再读曲库 —— 不再需要把桥接 token 粘进密码栏。
+        const fake = createFakeBlobFetch();
+        const combinedFetch = (async (url: string, init?: unknown) => (
+            url.includes('vercel.com/api/blob') || url.includes('fake.public.blob.vercel-storage.com')
+                ? fake.fetch(url, init as never)
+                : mockFetch(url)
+        )) as unknown as typeof fetch;
+        expect(await saveSession(blobEnv, { qqToken: 'qq-session', neteaseCookie: 'MUSIC_U=abc' }, combinedFetch)).toBe(true);
+
+        const salt = `coda-${Math.random().toString(16).slice(2)}`;
+        const body = await subsonicBody(await handleSubsonicRequest(
+            'getIndexes',
+            params({ u: 'cyrus', t: md5Hex(`test-password${salt}`), s: salt }),
+            blobEnv,
+            { fetchImpl: combinedFetch },
+        ));
+        expect(body.status).toBe('ok');
+        const indexes = body.indexes as { index: { name: string; artist: { id: string; name: string }[] }[] };
+        const artists = indexes.index.flatMap((group) => group.artist);
+        expect(artists).toEqual([{ id: 'qq:artist:0025NhlN2yWrP4', name: '周杰伦' }, { id: 'ne:artist:6452', name: '周杰伦' }]);
+    });
+
+    it('streams through the same token+salt auth without a plaintext password', async () => {
+        const fake = createFakeBlobFetch();
+        const combinedFetch = (async (url: string, init?: unknown) => (
+            url.includes('vercel.com/api/blob') || url.includes('fake.public.blob.vercel-storage.com')
+                ? fake.fetch(url, init as never)
+                : mockFetch(url)
+        )) as unknown as typeof fetch;
+        const salt = 'stream-salt';
+        const response = await handleSubsonicRequest(
+            'stream',
+            params({ u: 'cyrus', t: md5Hex(`test-password${salt}`), s: salt, id: 'ne:track:5257138' }),
+            blobEnv,
+            { fetchImpl: combinedFetch },
+        );
+        expect(response.status).toBe(302);
+        expect(response.headers.get('Location')).toBe('https://m801.music.126.net/xxx.mp3');
+    });
+});
+
+describe('handleSubsonicRequest download and user roles', () => {
+    it('download resolves the same play URL as stream (Coda offline caching)', async () => {
+        const ne = await call('download', { id: 'ne:track:5257138' });
+        expect(ne.status).toBe(302);
+        expect(ne.headers.get('Location')).toBe('https://m801.music.126.net/xxx.mp3');
+        const qq = await call('download', { id: 'qq:track:002abc123' });
+        expect(qq.status).toBe(302);
+        expect(qq.headers.get('Location')).toBe('https://qq.test/api/qq/audio?t=sealed');
+    });
+
+    it('getUser reports the roles the bridge actually implements', async () => {
+        const body = await subsonicBody(await call('getUser'));
+        const user = body.user as Record<string, unknown>;
+        expect(user.playlistRole).toBe(true);
+        expect(user.coverArtRole).toBe(true);
+        expect(user.downloadRole).toBe(true);
+        expect(user.streamRole).toBe(true);
+        expect(user.uploadRole).toBe(false);
+        expect(user.adminRole).toBe(false);
     });
 });
