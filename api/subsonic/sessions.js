@@ -10,6 +10,8 @@
 import { BLOB_SESSION_KEY_LABEL, BRIDGE_KEY_LABEL, sealJson, sha256Hex, unsealJson } from './crypto.js';
 /** 桥接 token（密封会话）的有效期：QQ 会话本身约 3 天，这里给 30 天，过期靠会话自己先到。 */
 export const BRIDGE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** 服务端密封剩不到这么久时，读一次就顺手重封：长期不碰设置页也不会静默丢会话。 */
+const BLOB_SESSION_REFRESH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 const KV_KEY = 'subsonic:bridge-session:v1';
 // Vercel Blob REST API（@vercel/blob 1.x 的实际调用约定，见其 SDK 源码）：
 // base `https://vercel.com/api/blob`，`x-api-version: 11`，Bearer 认证用
@@ -119,53 +121,54 @@ export async function saveSessionToKv(env, patch, fetchImpl = fetch) {
     const body = await kvFetch(env, `/set/${KV_KEY}/${encodeURIComponent(JSON.stringify(merged))}`, fetchImpl);
     return body?.result === 'OK';
 }
-/** 从 Blob 读会话：LIST 找对象，再 GET 公开 URL 取密封文本、解开；没配、读不到、解不开都回空会话（不抛错）。 */
-export async function loadSessionFromBlob(env, fetchImpl = fetch) {
+/** 从 Blob 读密封会话并解开：返回会话与密封的过期时间；没配、读不到、解不开都回 null（不抛错）。 */
+async function readBlobSession(env, fetchImpl = fetch) {
     if (!blobConfigured(env))
-        return {};
+        return null;
     // blobConfigured 已保证 secret 存在；这里再取一次是让类型收窄，不用 `!` 断言。
     const secret = env.QQ_SESSION_SECRET;
     if (!secret)
-        return {};
+        return null;
     try {
         const pathname = await blobSessionPathname(env);
         const listResponse = await fetchImpl(`${BLOB_API_BASE}/?prefix=${encodeURIComponent(pathname)}`, {
             headers: blobHeaders(env),
         });
         if (!listResponse.ok)
-            return {};
+            return null;
         const listBody = await listResponse.json().catch(() => null);
         const blobs = listBody?.blobs;
         const first = Array.isArray(blobs) ? blobs[0] : undefined;
         const url = first?.url;
         if (typeof url !== 'string' || !url)
-            return {};
+            return null;
         const getResponse = await fetchImpl(url);
         if (!getResponse.ok)
-            return {};
+            return null;
         const sealed = await getResponse.text().catch(() => '');
         if (!sealed)
-            return {};
+            return null;
         const payload = await unsealJson(secret, BLOB_SESSION_KEY_LABEL, sealed);
         if (!payload)
-            return {};
-        return pickSessionFields(payload);
+            return null;
+        const expiresAt = payload.exp;
+        if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt))
+            return null;
+        return { session: pickSessionFields(payload), expiresAt };
     }
     catch {
-        return {};
+        return null;
     }
 }
-/** 会话写进 Blob（与已存的合并，只覆盖给出的字段；内容先密封再上传）；没配或写失败回 false。 */
-export async function saveSessionToBlob(env, patch, fetchImpl = fetch) {
+/** 会话密封后写进 Blob（只写，不读、不合并）；没配或写失败回 false。 */
+async function putBlobSession(env, session, fetchImpl = fetch) {
     if (!blobConfigured(env))
         return false;
     const secret = env.QQ_SESSION_SECRET;
     if (!secret)
         return false;
     try {
-        const current = await loadSessionFromBlob(env, fetchImpl);
-        const merged = { ...current, ...patch };
-        const sealed = await sealJson(secret, BLOB_SESSION_KEY_LABEL, { ...merged }, BRIDGE_TOKEN_TTL_MS);
+        const sealed = await sealJson(secret, BLOB_SESSION_KEY_LABEL, { ...session }, BRIDGE_TOKEN_TTL_MS);
         const pathname = await blobSessionPathname(env);
         const response = await fetchImpl(`${BLOB_API_BASE}/?pathname=${encodeURIComponent(pathname)}`, {
             method: 'PUT',
@@ -182,6 +185,24 @@ export async function saveSessionToBlob(env, patch, fetchImpl = fetch) {
     catch {
         return false;
     }
+}
+/** 从 Blob 读会话：没配、读不到、解不开都回空会话（不抛错）。密封剩不到 7 天时顺手重封一次，写失败也不影响这次读到的会话。 */
+export async function loadSessionFromBlob(env, fetchImpl = fetch) {
+    const read = await readBlobSession(env, fetchImpl);
+    if (!read)
+        return {};
+    if (Object.keys(read.session).length > 0 && read.expiresAt - Date.now() < BLOB_SESSION_REFRESH_THRESHOLD_MS) {
+        await putBlobSession(env, read.session, fetchImpl);
+    }
+    return read.session;
+}
+/** 会话写进 Blob（与已存的合并，只覆盖给出的字段；内容先密封再上传）；没配或写失败回 false。 */
+export async function saveSessionToBlob(env, patch, fetchImpl = fetch) {
+    if (!blobConfigured(env))
+        return false;
+    const read = await readBlobSession(env, fetchImpl);
+    const merged = { ...(read?.session ?? {}), ...patch };
+    return putBlobSession(env, merged, fetchImpl);
 }
 /** 从服务端读会话：KV 优先，没配 KV 用 Blob，两者都没配回空会话。 */
 export async function loadSession(env, fetchImpl = fetch) {

@@ -142,6 +142,38 @@ describe('Blob session store', () => {
         });
     });
 
+    it('refreshes a nearly-expired Blob seal on read, but leaves a fresh one alone', async () => {
+        const fake = createFakeBlobFetch();
+        await saveSessionToBlob(blobEnv, { qqToken: 'qq-token', neteaseCookie: 'MUSIC_U=old' }, fake.fetch);
+        const putCount = () => fake.calls.filter((url) => url.includes('?pathname=')).length;
+        // 刚存的密封还剩 30 天：读不触发重写。
+        expect(putCount()).toBe(1);
+        await expect(loadSessionFromBlob(blobEnv, fake.fetch)).resolves.toEqual({
+            qqToken: 'qq-token',
+            neteaseCookie: 'MUSIC_U=old',
+        });
+        expect(putCount()).toBe(1);
+        // 只剩 1 天的密封：读一次就重封，之后再读也不重复写。
+        const [pathname] = [...fake.objects.keys()];
+        const shortSeal = await sealJson(
+            blobEnv.QQ_SESSION_SECRET!,
+            BLOB_SESSION_KEY_LABEL,
+            { qqToken: 'qq-token', neteaseCookie: 'MUSIC_U=old' },
+            24 * 60 * 60 * 1000,
+        );
+        fake.objects.set(pathname, shortSeal);
+        await expect(loadSessionFromBlob(blobEnv, fake.fetch)).resolves.toEqual({
+            qqToken: 'qq-token',
+            neteaseCookie: 'MUSIC_U=old',
+        });
+        expect(putCount()).toBe(2);
+        const refreshed = await unsealJson(blobEnv.QQ_SESSION_SECRET!, BLOB_SESSION_KEY_LABEL, fake.objects.get(pathname)!);
+        expect(refreshed).not.toBeNull();
+        expect((refreshed as { exp: number }).exp).toBeGreaterThan(Date.now() + 29 * 24 * 60 * 60 * 1000);
+        await loadSessionFromBlob(blobEnv, fake.fetch);
+        expect(putCount()).toBe(2);
+    });
+
     it('stores the session sealed with its own label, not as plaintext or a bridge token', async () => {
         const fake = createFakeBlobFetch();
         await saveSessionToBlob(blobEnv, { qqToken: 'qq-token' }, fake.fetch);

@@ -2,7 +2,7 @@
 // Subsonic 鉴权：标准 `u`/`p`（明文密码）或 `t`/`s`（token + salt，MD5(password + salt)）。
 // 只认一个固定账号（用户名默认 `cyrus`，`SUBSONIC_USER` 可覆盖）。
 // `SUBSONIC_PASSWORD` 没配时直接拒绝 —— fail closed，不放行任何请求。
-// 密码栏还可以填密封桥接 token（无 KV 时的“token 当密码”模式）：
+// 密码栏还可以填密封桥接 token（无服务端存储时的“token 当密码”模式）：
 // 先比环境密码，比不上再试着解开它 —— 解得开就是合法凭证，同时把里面的会话交出去。
 import { sha256Hex } from './crypto.js';
 import { md5Hex } from './md5.js';

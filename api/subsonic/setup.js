@@ -252,6 +252,9 @@ async function refreshStatus() {
   if (res.status === 401) { $('statusBox').textContent = '设置页登录已过期，请刷新页面重新输入密码。'; return; }
   const qq = res.body.qq || {}; const ne = res.body.netease || {};
   const qqExp = qq.expiresAt ? new Date(qq.expiresAt).toLocaleString() : '';
+  // 导出的桥接 token 只认明文密码鉴权，Coda 只发 t/s，粘贴进去会得 code 40；
+  // 服务端保存模式下 Coda 用固定密码，所以这个按钮只在 token 模式留着。
+  show('exportBtn', res.body.mode === 'token');
   $('statusBox').innerHTML =
     '模式：' + (res.body.mode === 'kv' ? '服务端保存（KV）' : res.body.mode === 'blob' ? '服务端保存（Blob）' : '桥接 token 当密码') + '<br>' +
     'QQ 音乐：' + (qq.loggedIn ? '<span class="ok">已登录' + (qq.nickname ? '（' + escapeHtml(qq.nickname) + '）' : '') + (qqExp ? '，有效期至 ' + qqExp : '') + '</span>' : '<span class="bad">未登录</span>') + '<br>' +
