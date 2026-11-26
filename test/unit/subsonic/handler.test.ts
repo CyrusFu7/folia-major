@@ -240,6 +240,22 @@ describe('handleSubsonicRequest stream and cover art', () => {
         expect(response.headers.get('Location')).toBe('https://m801.music.126.net/xxx.mp3');
     });
 
+    it('stream asks NetEase /song/url/v1 with randomCNIP=true and redirects on success', async () => {
+        const requestedUrls: string[] = [];
+        const capturingFetch = (async (rawUrl: string) => {
+            requestedUrls.push(rawUrl);
+            return mockFetch(rawUrl);
+        }) as unknown as typeof fetch;
+        const response = await handleSubsonicRequest(
+            'stream', params({ ...authed, id: 'ne:track:5257138' }), env, { fetchImpl: capturingFetch },
+        );
+        const songUrlRequest = requestedUrls.find((rawUrl) => new URL(rawUrl).pathname === '/song/url/v1');
+        expect(songUrlRequest).toBeDefined();
+        expect(new URL(songUrlRequest!).searchParams.get('randomCNIP')).toBe('true');
+        expect(response.status).toBe(302);
+        expect(response.headers.get('Location')).toBe('https://m801.music.126.net/xxx.mp3');
+    });
+
     it('stream returns Subsonic error 50 with a Chinese message when the QQ session expired', async () => {
         const token = await sealBridgeSession(env, { qqToken: 'qq-session', qqExpiresAt: Date.now() - 1000 });
         const body = await subsonicBody(await handleSubsonicRequest(

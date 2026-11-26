@@ -494,9 +494,9 @@ export async function getQqPlayUrl(env, session, songMid, fetchImpl) {
     const url = typeof rawUrl === 'string' ? rawUrl : '';
     return { url: url || null, httpStatus: status };
 }
-/** 网易云播放链接：`/song/url/v1?id=&level=exhigh`。 */
+/** 网易云播放链接：`/song/url/v1?id=&level=exhigh&randomCNIP=true`（randomCNIP 绕过美国 IP 的“暂无版权”拒绝）。 */
 export async function getNePlayUrl(env, session, songId, fetchImpl) {
-    const { status, body } = await neGet(env, session, '/song/url/v1', { id: songId, level: 'exhigh', https: 'true' }, fetchImpl);
+    const { status, body } = await neGet(env, session, '/song/url/v1', { id: songId, level: 'exhigh', randomCNIP: 'true', https: 'true' }, fetchImpl);
     if (status !== 200 || !isRecord(body))
         return { url: null };
     const first = isRecord(body.data) ? undefined : asArray(body.data)[0];
